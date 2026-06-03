@@ -1,6 +1,8 @@
 import { CELL } from './LevelData.js';
 
 const CELL_SIZE = 40;
+const GOAL_RADIUS = CELL_SIZE * 0.42;
+const STATIC_TRAP_RADIUS = CELL_SIZE * 0.36;
 
 export default class Physics {
   constructor() {
@@ -17,11 +19,15 @@ export default class Physics {
 
     this.hitWalls = [];
     this._prevWallKeys = new Set();
+    this._currentWallKeys = new Set();
+    this._hitImpacted = false;
     this.falling = false;
     this.fallProgress = 0;
     this.fallType = null;
     this.goalX = null;
     this.goalY = null;
+    this.fallStartX = null;
+    this.fallStartY = null;
   }
 
   reset(col, row) {
@@ -30,17 +36,22 @@ export default class Physics {
     this.vx = 0;
     this.vy = 0;
     this.hitWalls = [];
-    this._prevWallKeys = new Set();
+    this._prevWallKeys.clear();
+    this._currentWallKeys.clear();
+    this._hitImpacted = false;
     this.falling = false;
     this.fallProgress = 0;
     this.fallType = null;
     this.goalX = null;
     this.goalY = null;
+    this.fallStartX = null;
+    this.fallStartY = null;
   }
 
-  update(ax, ay, grid, movingTraps = [], goalUnlocked = true) {
+  update(ax, ay, grid, movingTraps = [], goalUnlocked = true, frameScale = 1) {
+    frameScale = Math.max(0, Math.min(3, frameScale));
     if (this.falling) {
-      this.fallProgress += 0.055;
+      this.fallProgress += 0.055 * frameScale;
       return {
         falling: true,
         complete: this.fallProgress >= 1,
@@ -48,10 +59,11 @@ export default class Physics {
       };
     }
 
-    this.vx += ax * this.accelScale;
-    this.vy += ay * this.accelScale;
-    this.vx *= this.friction;
-    this.vy *= this.friction;
+    this.vx += ax * this.accelScale * frameScale;
+    this.vy += ay * this.accelScale * frameScale;
+    const friction = Math.pow(this.friction, frameScale);
+    this.vx *= friction;
+    this.vy *= friction;
 
     const speed = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
     if (speed > this.maxSpeed) {
@@ -64,10 +76,13 @@ export default class Physics {
       this.vy = 0;
     }
 
-    this.x += this.vx;
-    this.y += this.vy;
+    this.x += this.vx * frameScale;
+    this.y += this.vy * frameScale;
 
     this.hitWalls = [];
+    this._currentWallKeys.clear();
+    this._hitImpacted = false;
+    this.resolveOuterBounds(grid);
     const { impacted } = this.resolveCollisions(grid);
     const staticTrap = this.findStaticTrap(grid);
     const movingTrap = this.findMovingTrap(movingTraps);
@@ -79,6 +94,7 @@ export default class Physics {
         hit: impacted,
         hitTrap: Boolean(staticTrap),
         hitMovingTrap: Boolean(movingTrap),
+        trapPosition: trap,
         speed: this.getSpeed(),
       };
     }
@@ -95,8 +111,8 @@ export default class Physics {
   }
 
   resolveCollisions(grid) {
-    let touching = false;
-    let impacted = false;
+    let touching = this.hitWalls.length > 0;
+    let impacted = this._hitImpacted;
     const rows = grid.length;
     const cols = grid[0].length;
     const minCol = Math.max(0, Math.floor((this.x - this.radius) / CELL_SIZE));
@@ -114,15 +130,41 @@ export default class Physics {
         const bottom = top + CELL_SIZE;
         const closestX = Math.max(left, Math.min(this.x, right));
         const closestY = Math.max(top, Math.min(this.y, bottom));
-        const dx = this.x - closestX;
-        const dy = this.y - closestY;
+        let dx = this.x - closestX;
+        let dy = this.y - closestY;
         const dist = Math.sqrt(dx * dx + dy * dy);
 
         if (dist >= this.radius) continue;
         touching = true;
 
         if (dist === 0) {
-          this.x += this.radius;
+          let nx = -1;
+          let ny = 0;
+          let amount = this.x - left + this.radius;
+          let speed = Math.max(0, -this.vx);
+
+          const rightAmount = right - this.x + this.radius;
+          const rightSpeed = Math.max(0, this.vx);
+          if (rightAmount < amount || (rightAmount === amount && rightSpeed > speed)) {
+            nx = 1; ny = 0; amount = rightAmount; speed = rightSpeed;
+          }
+
+          const topAmount = this.y - top + this.radius;
+          const topSpeed = Math.max(0, -this.vy);
+          if (topAmount < amount || (topAmount === amount && topSpeed > speed)) {
+            nx = 0; ny = -1; amount = topAmount; speed = topSpeed;
+          }
+
+          const bottomAmount = bottom - this.y + this.radius;
+          const bottomSpeed = Math.max(0, this.vy);
+          if (bottomAmount < amount || (bottomAmount === amount && bottomSpeed > speed)) {
+            nx = 0; ny = 1; amount = bottomAmount;
+          }
+
+          this.x += nx * amount;
+          this.y += ny * amount;
+          dx = nx;
+          dy = ny;
         } else {
           const overlap = this.radius - dist;
           this.x += (dx / dist) * overlap;
@@ -139,30 +181,59 @@ export default class Physics {
           else if (Math.abs(this.vy) < 0.5) this.vy *= 0.1;
         }
 
-        this.hitWalls.push({ col, row });
+        if (this._recordWallHit(col, row)) impacted = true;
       }
     }
 
     if (touching) {
-      const keys = this.hitWalls.map(({ col, row }) => `${col},${row}`);
-      impacted = keys.some(key => !this._prevWallKeys.has(key));
-      this._prevWallKeys = new Set(keys);
+      const previous = this._prevWallKeys;
+      this._prevWallKeys = this._currentWallKeys;
+      this._currentWallKeys = previous;
     } else {
-      this._prevWallKeys = new Set();
+      this._prevWallKeys.clear();
     }
 
     return { touching, impacted };
   }
 
+  resolveOuterBounds(grid) {
+    const rows = grid.length;
+    const cols = grid[0].length;
+    const minX = CELL_SIZE + this.radius;
+    const maxX = (cols - 1) * CELL_SIZE - this.radius;
+    const minY = CELL_SIZE + this.radius;
+    const maxY = (rows - 1) * CELL_SIZE - this.radius;
+
+    if (this.x < minX) {
+      this.x = minX;
+      if (this.vx < 0) this.vx = -this.vx * this.bounceCoeff;
+      this._hitImpacted = this._recordWallHit(0, this._toGridIndex(this.y, rows)) || this._hitImpacted;
+    } else if (this.x > maxX) {
+      this.x = maxX;
+      if (this.vx > 0) this.vx = -this.vx * this.bounceCoeff;
+      this._hitImpacted = this._recordWallHit(cols - 1, this._toGridIndex(this.y, rows)) || this._hitImpacted;
+    }
+
+    if (this.y < minY) {
+      this.y = minY;
+      if (this.vy < 0) this.vy = -this.vy * this.bounceCoeff;
+      this._hitImpacted = this._recordWallHit(this._toGridIndex(this.x, cols), 0) || this._hitImpacted;
+    } else if (this.y > maxY) {
+      this.y = maxY;
+      if (this.vy > 0) this.vy = -this.vy * this.bounceCoeff;
+      this._hitImpacted = this._recordWallHit(this._toGridIndex(this.x, cols), rows - 1) || this._hitImpacted;
+    }
+  }
+
   checkGoal(grid) {
-    const goal = this.findGridCell(grid, CELL.GOAL, this.radius * 0.8);
+    const goal = this.findGridCell(grid, CELL.GOAL, this.radius + GOAL_RADIUS);
     if (!goal) return false;
     this.beginFall('goal', goal.x, goal.y);
     return true;
   }
 
   findStaticTrap(grid) {
-    return this.findGridCell(grid, CELL.TRAP, this.radius * 0.9);
+    return this.findGridCell(grid, CELL.TRAP, this.radius + STATIC_TRAP_RADIUS);
   }
 
   findStar(grid) {
@@ -175,7 +246,8 @@ export default class Physics {
       if (!trap.active) continue;
       const dx = this.x - trap.x;
       const dy = this.y - trap.y;
-      if (Math.sqrt(dx * dx + dy * dy) < this.radius + (trap.radius || 13)) {
+      const threshold = this.radius + (trap.radius || 13);
+      if (dx * dx + dy * dy < threshold * threshold) {
         return { x: trap.x, y: trap.y };
       }
     }
@@ -183,23 +255,43 @@ export default class Physics {
   }
 
   findGridCell(grid, cellType, threshold) {
-    for (let row = 0; row < grid.length; row++) {
-      for (let col = 0; col < grid[row].length; col++) {
+    const halfCell = CELL_SIZE / 2;
+    const minCol = Math.max(0, Math.ceil((this.x - threshold - halfCell) / CELL_SIZE));
+    const maxCol = Math.min(grid[0].length - 1, Math.floor((this.x + threshold - halfCell) / CELL_SIZE));
+    const minRow = Math.max(0, Math.ceil((this.y - threshold - halfCell) / CELL_SIZE));
+    const maxRow = Math.min(grid.length - 1, Math.floor((this.y + threshold - halfCell) / CELL_SIZE));
+    const thresholdSquared = threshold * threshold;
+
+    for (let row = minRow; row <= maxRow; row++) {
+      for (let col = minCol; col <= maxCol; col++) {
         if (grid[row][col] !== cellType) continue;
         const x = col * CELL_SIZE + CELL_SIZE / 2;
         const y = row * CELL_SIZE + CELL_SIZE / 2;
         const dx = this.x - x;
         const dy = this.y - y;
-        if (Math.sqrt(dx * dx + dy * dy) < threshold) return { col, row, x, y };
+        if (dx * dx + dy * dy < thresholdSquared) return { col, row, x, y };
       }
     }
     return null;
+  }
+
+  _toGridIndex(value, max) {
+    return Math.max(0, Math.min(max - 1, Math.floor(value / CELL_SIZE)));
+  }
+
+  _recordWallHit(col, row) {
+    this.hitWalls.push({ col, row });
+    const key = row * 64 + col;
+    this._currentWallKeys.add(key);
+    return !this._prevWallKeys.has(key);
   }
 
   beginFall(type, x, y) {
     this.falling = true;
     this.fallProgress = 0;
     this.fallType = type;
+    this.fallStartX = this.x;
+    this.fallStartY = this.y;
     this.goalX = x;
     this.goalY = y;
     this.vx = 0;
@@ -210,14 +302,22 @@ export default class Physics {
     return Math.sqrt(this.vx * this.vx + this.vy * this.vy);
   }
 
-  getDrawPos() {
-    if (!this.falling) return { x: this.x, y: this.y, radius: this.radius };
-    const scale = 1 - this.fallProgress;
-    return {
-      x: this.goalX ?? this.x,
-      y: this.goalY ?? this.y,
-      radius: this.radius * Math.max(0, scale),
-    };
+  getDrawPos(target = {}) {
+    if (!this.falling) {
+      target.x = this.x;
+      target.y = this.y;
+      target.radius = this.radius;
+      return target;
+    }
+    const progress = Math.min(1, this.fallProgress);
+    const suctionProgress = this.fallType === 'trap'
+      ? 1 - Math.pow(1 - progress, 3)
+      : progress;
+    const scale = 1 - progress;
+    target.x = (this.fallStartX ?? this.x) + ((this.goalX ?? this.x) - (this.fallStartX ?? this.x)) * suctionProgress;
+    target.y = (this.fallStartY ?? this.y) + ((this.goalY ?? this.y) - (this.fallStartY ?? this.y)) * suctionProgress;
+    target.radius = this.radius * Math.max(0, scale);
+    return target;
   }
 }
 

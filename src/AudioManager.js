@@ -1,7 +1,12 @@
+const BACKGROUND_MUSIC_VOLUME = 0.0425;
+const SFX_GAIN = 1.35;
+
 export default class AudioManager {
   constructor() {
     this.ctx = null;
     this.enabled = true;
+    this.backgroundMusic = null;
+    this.sfxGainNode = null;
   }
 
   init() {
@@ -10,6 +15,9 @@ export default class AudioManager {
       const AudioContext = window.AudioContext || window.webkitAudioContext;
       if (!AudioContext) throw new Error('AudioContext unavailable');
       this.ctx = new AudioContext();
+      this.sfxGainNode = this.ctx.createGain();
+      this.sfxGainNode.gain.value = SFX_GAIN;
+      this.sfxGainNode.connect(this.ctx.destination);
     } catch (e) {
       console.warn('Web Audio API 不可用');
       this.enabled = false;
@@ -29,7 +37,7 @@ export default class AudioManager {
       const gain = ctx.createGain();
       gain.gain.value = 0.0001;
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this._sfxOutput());
       osc.start(ctx.currentTime);
       osc.stop(ctx.currentTime + 0.02);
       return true;
@@ -39,11 +47,33 @@ export default class AudioManager {
     }
   }
 
+  playBackgroundMusic() {
+    if (!this.backgroundMusic) {
+      this.backgroundMusic = new Audio(`${import.meta.env.BASE_URL}audio/pixel-city-beat.mp3`);
+      this.backgroundMusic.loop = true;
+      this.backgroundMusic.preload = 'auto';
+      this.backgroundMusic.volume = BACKGROUND_MUSIC_VOLUME;
+    }
+    this.backgroundMusic.play().catch((error) => {
+      console.warn('背景音乐播放失败:', error);
+    });
+  }
+
+  stopBackgroundMusic() {
+    if (!this.backgroundMusic) return;
+    this.backgroundMusic.pause();
+    this.backgroundMusic.currentTime = 0;
+  }
+
   _ensure() {
     if (!this.ctx) this.init();
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+  }
+
+  _sfxOutput() {
+    return this.sfxGainNode || this.ctx?.destination;
   }
 
   playReady() {
@@ -62,7 +92,7 @@ export default class AudioManager {
       gain.gain.linearRampToValueAtTime(0.15, start + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.01, start + 0.22);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this._sfxOutput());
       osc.start(start);
       osc.stop(start + 0.22);
     });
@@ -90,7 +120,7 @@ export default class AudioManager {
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + dur);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + dur);
   }
@@ -113,7 +143,7 @@ export default class AudioManager {
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.4);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + 0.4);
   }
@@ -150,7 +180,7 @@ export default class AudioManager {
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     noise.start(ctx.currentTime);
     noise.stop(ctx.currentTime + 0.6);
   }
@@ -176,7 +206,7 @@ export default class AudioManager {
       gain.gain.exponentialRampToValueAtTime(0.01, startTime + 0.8);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this._sfxOutput());
       osc.start(startTime);
       osc.stop(startTime + 0.8);
     });
@@ -203,9 +233,59 @@ export default class AudioManager {
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + dur);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + dur);
+  }
+
+  playTrapSuction() {
+    if (!this.enabled) return;
+    this._ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const start = ctx.currentTime;
+    const tone = ctx.createOscillator();
+    const toneFilter = ctx.createBiquadFilter();
+    const toneGain = ctx.createGain();
+    tone.type = 'sine';
+    tone.frequency.setValueAtTime(260, start);
+    tone.frequency.exponentialRampToValueAtTime(68, start + 0.42);
+    toneFilter.type = 'lowpass';
+    toneFilter.frequency.setValueAtTime(860, start);
+    toneFilter.frequency.exponentialRampToValueAtTime(140, start + 0.42);
+    toneFilter.Q.value = 4;
+    toneGain.gain.setValueAtTime(0, start);
+    toneGain.gain.linearRampToValueAtTime(0.13, start + 0.04);
+    toneGain.gain.exponentialRampToValueAtTime(0.01, start + 0.42);
+    tone.connect(toneFilter);
+    toneFilter.connect(toneGain);
+    toneGain.connect(this._sfxOutput());
+    tone.start(start);
+    tone.stop(start + 0.42);
+
+    const bufferSize = Math.floor(ctx.sampleRate * 0.24);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let index = 0; index < bufferSize; index++) {
+      const fade = 1 - index / bufferSize;
+      data[index] = (Math.random() * 2 - 1) * fade * 0.16;
+    }
+    const noise = ctx.createBufferSource();
+    const noiseFilter = ctx.createBiquadFilter();
+    const noiseGain = ctx.createGain();
+    noise.buffer = buffer;
+    noiseFilter.type = 'bandpass';
+    noiseFilter.frequency.setValueAtTime(620, start);
+    noiseFilter.frequency.exponentialRampToValueAtTime(160, start + 0.24);
+    noiseFilter.Q.value = 2.8;
+    noiseGain.gain.setValueAtTime(0.08, start);
+    noiseGain.gain.exponentialRampToValueAtTime(0.01, start + 0.24);
+    noise.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(this._sfxOutput());
+    noise.start(start);
+    noise.stop(start + 0.24);
   }
 
   playTrapDeath() {
@@ -222,7 +302,7 @@ export default class AudioManager {
     gain.gain.setValueAtTime(0.3, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.35);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + 0.35);
 
@@ -238,9 +318,49 @@ export default class AudioManager {
     noiseGain.gain.setValueAtTime(0.25, ctx.currentTime);
     noiseGain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.15);
     noise.connect(noiseGain);
-    noiseGain.connect(ctx.destination);
+    noiseGain.connect(this._sfxOutput());
     noise.start(ctx.currentTime);
     noise.stop(ctx.currentTime + 0.15);
+  }
+
+  playCountdownTick(seconds = 5) {
+    if (!this.enabled) return;
+    this._ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.value = 720 + (5 - Math.max(1, seconds)) * 95;
+    gain.gain.setValueAtTime(0.16, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.12);
+    osc.connect(gain);
+    gain.connect(this._sfxOutput());
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.12);
+  }
+
+  playTimeout() {
+    if (!this.enabled) return;
+    this._ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    [310, 220].forEach((frequency, index) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = ctx.currentTime + index * 0.16;
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(frequency, start);
+      osc.frequency.exponentialRampToValueAtTime(70, start + 0.38);
+      gain.gain.setValueAtTime(0.24, start);
+      gain.gain.exponentialRampToValueAtTime(0.01, start + 0.4);
+      osc.connect(gain);
+      gain.connect(this._sfxOutput());
+      osc.start(start);
+      osc.stop(start + 0.4);
+    });
   }
 
   playStarCollect() {
@@ -257,7 +377,7 @@ export default class AudioManager {
     gain.gain.setValueAtTime(0.25, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.2);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._sfxOutput());
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + 0.2);
   }
@@ -278,7 +398,7 @@ export default class AudioManager {
       gain.gain.linearRampToValueAtTime(0.2, start + 0.03);
       gain.gain.exponentialRampToValueAtTime(0.01, start + 0.5);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this._sfxOutput());
       osc.start(start);
       osc.stop(start + 0.5);
     });

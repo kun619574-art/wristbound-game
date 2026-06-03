@@ -10,10 +10,28 @@ const HH = MAZE / 2;
 const WALL_H = 18;
 const BALL_Z = WALL_H + 13;
 const BALL_R = 12;
+const MAX_PIXEL_RATIO = 2;
+const MOBILE_MAX_PIXEL_RATIO = 1;
+const MOBILE_MIN_PIXEL_RATIO = 0.72;
+const MOBILE_LEVEL_PIXEL_RATIO = 0.86;
+const MOBILE_FULL_QUERY = '(max-width: 820px), (pointer: coarse)';
+const STATIC_TRAP_GLOW = 0xff6f86;
+const STATIC_TRAP_RIM = 0x6a1d28;
+const STATIC_TRAP_EMISSIVE = 0xff3e5b;
+const STATIC_TRAP_INNER = 0x350b12;
+const STATIC_TRAP_ACCENT = 0xffbac4;
+const CHASE_TRAP_GLOW = 0x9966ff;
+const CHASE_TRAP_RIM = 0x201044;
+const CHASE_TRAP_EMISSIVE = 0x6f38e8;
+const CHASE_TRAP_INNER = 0x14082e;
+const CHASE_TRAP_ACCENT = 0xc5a5ff;
+const TRAIL_OPACITIES = [0.26, 0.22, 0.17, 0.12, 0.075, 0.035];
 
 export default class Renderer {
   constructor(canvas) {
     this.canvas = canvas;
+    this._mobilePerformanceMode = window.matchMedia(MOBILE_FULL_QUERY).matches;
+    if (this._mobilePerformanceMode) document.documentElement.classList.add('mobile-full-performance');
     this.time = 0;
     this._currentLevel = -1;
     this._levelColor = new THREE.Color();
@@ -22,6 +40,24 @@ export default class Renderer {
     this._rippleCursor = 0;
     this._trailTick = 0;
     this._trailReady = false;
+    this._gridRevision = -1;
+    this._activeGrid = null;
+    this._movingTrapSyncToken = 0;
+    this._lastBallPos = { x: 0, y: 0 };
+    this._drawPos = { x: 0, y: 0, radius: BALL_R };
+    this._lastFrameTime = 0;
+    this._frameTimeEma = 1000 / 60;
+    this._lastResolutionAdjustTime = performance.now();
+    this._decorativeFrame = 0;
+    this._maxPixelRatio = Math.min(
+      window.devicePixelRatio || 1,
+      this._mobilePerformanceMode ? MOBILE_MAX_PIXEL_RATIO : MAX_PIXEL_RATIO
+    );
+    this._pixelRatio = this._maxPixelRatio;
+    this._scratchBallPoint = new THREE.Vector3();
+    this._scratchTrailPoint = new THREE.Vector3();
+    this._scratchShadowDirection = new THREE.Vector2();
+    this._scratchRollAxis = new THREE.Vector3();
 
     this._initRenderer();
     this._createEnvMap();
@@ -41,17 +77,33 @@ export default class Renderer {
     return new THREE.Vector3(x - HW, HH - y, z);
   }
 
+  _segments(desktop, mobile) {
+    return this._mobilePerformanceMode ? mobile : desktop;
+  }
+
+  _surfaceMaterial(parameters) {
+    if (!this._mobilePerformanceMode) return new THREE.MeshPhysicalMaterial(parameters);
+    const {
+      transmission,
+      thickness,
+      clearcoat,
+      clearcoatRoughness,
+      ...standardParameters
+    } = parameters;
+    return new THREE.MeshStandardMaterial(standardParameters);
+  }
+
   _initRenderer() {
     this.gl = new THREE.WebGLRenderer({
       canvas: this.canvas,
-      antialias: true,
+      antialias: !this._mobilePerformanceMode,
       powerPreference: 'high-performance',
     });
-    this.gl.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.gl.setPixelRatio(this._pixelRatio);
     this.gl.toneMapping = THREE.ACESFilmicToneMapping;
     this.gl.toneMappingExposure = 1.2;
-    this.gl.shadowMap.enabled = true;
-    this.gl.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.gl.shadowMap.enabled = !this._mobilePerformanceMode;
+    this.gl.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x08174f);
@@ -127,12 +179,12 @@ export default class Renderer {
 
     this._orbitKey = new THREE.PointLight(0xffffff, 185, 760, 1.8);
     this._orbitKey.position.set(-180, 170, 190);
-    this._orbitKey.castShadow = true;
+    this._orbitKey.castShadow = !this._mobilePerformanceMode;
     this._orbitKey.shadow.mapSize.set(512, 512);
     this._orbitKey.shadow.camera.near = 15;
     this._orbitKey.shadow.camera.far = 760;
     this._orbitKey.shadow.bias = -0.001;
-    this.scene.add(this._orbitKey);
+    if (!this._mobilePerformanceMode) this.scene.add(this._orbitKey);
 
     this._accentLights = [
       new THREE.PointLight(0x4bdcff, 82, 560, 1.9),
@@ -140,15 +192,15 @@ export default class Renderer {
     ];
     this._accentLights[0].position.set(210, 0, 105);
     this._accentLights[1].position.set(-210, 0, 98);
-    this.scene.add(...this._accentLights);
+    if (!this._mobilePerformanceMode) this.scene.add(...this._accentLights);
 
     this._ballLight = new THREE.PointLight(0xffffff, 1.1, 230);
     this._ballLight.position.z = BALL_Z;
-    this.scene.add(this._ballLight);
+    if (!this._mobilePerformanceMode) this.scene.add(this._ballLight);
   }
 
   _initTray() {
-    this._trayMat = new THREE.MeshPhysicalMaterial({
+    this._trayMat = this._surfaceMaterial({
       color: 0x48cfff,
       roughness: 0.18,
       metalness: 0.02,
@@ -163,7 +215,7 @@ export default class Renderer {
     });
 
     this._tray = new THREE.Mesh(
-      new RoundedBoxGeometry(MAZE + 34, MAZE + 34, 17, 5, 13),
+      new RoundedBoxGeometry(MAZE + 34, MAZE + 34, 17, 5, this._segments(13, 7)),
       this._trayMat
     );
     this._tray.position.z = -10;
@@ -184,7 +236,7 @@ export default class Renderer {
     this._trayGlow.position.z = -0.15;
     this.scene.add(this._trayGlow);
 
-    this._frameMat = new THREE.MeshPhysicalMaterial({
+    this._frameMat = this._surfaceMaterial({
       color: 0xb9f0ff,
       roughness: 0.12,
       metalness: 0.02,
@@ -201,9 +253,9 @@ export default class Renderer {
     this._frame = new THREE.Group();
     const frameOffset = MAZE / 2 + 11;
     const frameZ = 9;
-    const horizontal = new RoundedBoxGeometry(MAZE + 32, 20, 24, 4, 7);
-    const vertical = new RoundedBoxGeometry(20, MAZE + 32, 24, 4, 7);
-    const corner = new RoundedBoxGeometry(34, 34, 30, 5, 9);
+    const horizontal = new RoundedBoxGeometry(MAZE + 32, 20, 24, 4, this._segments(7, 4));
+    const vertical = new RoundedBoxGeometry(20, MAZE + 32, 24, 4, this._segments(7, 4));
+    const corner = new RoundedBoxGeometry(34, 34, 30, 5, this._segments(9, 5));
 
     [
       [horizontal, 0, frameOffset],
@@ -234,7 +286,7 @@ export default class Renderer {
   }
 
   _initFloor() {
-    this._floorMat = new THREE.MeshPhysicalMaterial({
+    this._floorMat = this._surfaceMaterial({
       color: 0x177ccb,
       roughness: 0.46,
       metalness: 0,
@@ -281,17 +333,20 @@ export default class Renderer {
       transparent: true,
       opacity: 0.11,
     });
+    const gridPoints = [];
     for (let i = 0; i <= GRID; i++) {
       const offset = i * CELL_SIZE;
-      this.scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([
+      gridPoints.push(
         new THREE.Vector3(offset - HW, -HH, 0.12),
         new THREE.Vector3(offset - HW, HH, 0.12),
-      ]), this._gridMat));
-      this.scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(-HW, offset - HH, 0.12),
         new THREE.Vector3(HW, offset - HH, 0.12),
-      ]), this._gridMat));
+      );
     }
+    this.scene.add(new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(gridPoints),
+      this._gridMat
+    ));
   }
 
   _updateFloorTiles(level) {
@@ -313,15 +368,21 @@ export default class Renderer {
 
   _initEffects() {
     this._glowTexture = this._createGlowTexture();
-    this._lightPools = [
-      this._createLightPool(0x4bdcff, 150, 0.36),
-      this._createLightPool(0xff5ab6, 160, 0.3),
-      this._createLightPool(0xfff0a0, 132, 0.26),
-    ];
+    const lightPoolConfigs = this._mobilePerformanceMode
+      ? [[0xfff0a0, 132, 0.24, this._orbitKey.position]]
+      : [
+          [0x4bdcff, 150, 0.36, this._accentLights[0].position],
+          [0xff5ab6, 160, 0.3, this._accentLights[1].position],
+          [0xfff0a0, 132, 0.26, this._orbitKey.position],
+        ];
+    this._lightPools = lightPoolConfigs.map(([color, radius, opacity]) =>
+      this._createLightPool(color, radius, opacity)
+    );
+    this._lightPoolSources = lightPoolConfigs.map(([, , , source]) => source);
 
-    this._ripples = Array.from({ length: 5 }, () => {
+    this._ripples = Array.from({ length: this._mobilePerformanceMode ? 3 : 5 }, () => {
       const mesh = new THREE.Mesh(
-        new THREE.RingGeometry(10, 12, 48),
+        new THREE.RingGeometry(10, 12, this._segments(48, 24)),
         new THREE.MeshBasicMaterial({
           color: 0xffffff,
           transparent: true,
@@ -398,8 +459,8 @@ export default class Renderer {
     if (!count) return;
 
     this._levelColor.set(level.color);
-    const geometry = new RoundedBoxGeometry(CELL_SIZE - 2, CELL_SIZE - 2, WALL_H + 6, 3, 5);
-    const material = new THREE.MeshPhysicalMaterial({
+    const geometry = new RoundedBoxGeometry(CELL_SIZE - 2, CELL_SIZE - 2, WALL_H + 6, 3, this._segments(5, 3));
+    const material = this._surfaceMaterial({
       color: level.color,
       emissive: new THREE.Color(level.color).multiplyScalar(0.22),
       emissiveIntensity: 0.14,
@@ -419,7 +480,7 @@ export default class Renderer {
     this._wallMesh.receiveShadow = true;
 
     this._wallCapMesh = new THREE.InstancedMesh(
-      new RoundedBoxGeometry(CELL_SIZE - 8, CELL_SIZE - 8, 2.4, 2, 4),
+      new RoundedBoxGeometry(CELL_SIZE - 8, CELL_SIZE - 8, 2.4, 2, this._segments(4, 3)),
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
@@ -431,7 +492,7 @@ export default class Renderer {
     );
 
     this._wallBaseMesh = new THREE.InstancedMesh(
-      new RoundedBoxGeometry(CELL_SIZE - 1, CELL_SIZE - 1, 3.2, 2, 4),
+      new RoundedBoxGeometry(CELL_SIZE - 1, CELL_SIZE - 1, 3.2, 2, this._segments(4, 3)),
       new THREE.MeshBasicMaterial({
         color: 0x061539,
         transparent: true,
@@ -469,15 +530,16 @@ export default class Renderer {
     this._wallMesh.instanceMatrix.needsUpdate = true;
     this._wallCapMesh.instanceMatrix.needsUpdate = true;
     this._wallBaseMesh.instanceMatrix.needsUpdate = true;
-    this.scene.add(this._wallBaseMesh, this._wallMesh, this._wallCapMesh);
+    this.scene.add(this._wallBaseMesh, this._wallMesh);
+    if (!this._mobilePerformanceMode) this.scene.add(this._wallCapMesh);
   }
 
   _initBall() {
     this._ballGroup = new THREE.Group();
 
     this.ball3D = new THREE.Mesh(
-      new THREE.SphereGeometry(BALL_R, 40, 40),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.SphereGeometry(BALL_R, this._segments(40, 24), this._segments(40, 20)),
+      this._surfaceMaterial({
         color: 0xf3f5f7,
         emissive: 0x090d14,
         emissiveIntensity: 0.08,
@@ -505,8 +567,8 @@ export default class Renderer {
     accentBandMaterial.color.set(0xf7fbff);
     accentBandMaterial.opacity = 0.55;
     this._ballBands = [
-      new THREE.Mesh(new THREE.TorusGeometry(BALL_R - 0.15, 0.58, 8, 56), bandMaterial),
-      new THREE.Mesh(new THREE.TorusGeometry(BALL_R - 0.15, 0.48, 8, 56), accentBandMaterial),
+      new THREE.Mesh(new THREE.TorusGeometry(BALL_R - 0.15, 0.58, this._segments(8, 6), this._segments(56, 32)), bandMaterial),
+      new THREE.Mesh(new THREE.TorusGeometry(BALL_R - 0.15, 0.48, this._segments(8, 6), this._segments(56, 32)), accentBandMaterial),
     ];
     this._ballBands[1].rotation.x = Math.PI / 2;
     this._ballGroup.add(...this._ballBands);
@@ -519,8 +581,8 @@ export default class Renderer {
       metalness: 0.82,
     });
     this._ballMarkers = [
-      new THREE.Mesh(new THREE.SphereGeometry(1.95, 16, 16), markerMaterial),
-      new THREE.Mesh(new THREE.SphereGeometry(1.4, 16, 16), markerMaterial),
+      new THREE.Mesh(new THREE.SphereGeometry(1.95, this._segments(16, 10), this._segments(16, 8)), markerMaterial),
+      new THREE.Mesh(new THREE.SphereGeometry(1.4, this._segments(16, 10), this._segments(16, 8)), markerMaterial),
     ];
     this._ballMarkers[0].position.set(0, 0, BALL_R + 0.15);
     this._ballMarkers[1].position.set(BALL_R + 0.15, 0, 0);
@@ -529,14 +591,16 @@ export default class Renderer {
     this._ballGroup.position.z = BALL_Z;
     this.scene.add(this._ballGroup);
 
-    this._ballShadows = [
-      this._createBallShadow(this._orbitKey, 0.28, 15, 8.2),
-      this._createBallShadow(this._accentLights[0], 0.12, 13.5, 7.4),
-      this._createBallShadow(this._accentLights[1], 0.1, 13, 7),
-    ];
+    this._ballShadows = this._mobilePerformanceMode
+      ? [this._createBallShadow(this._orbitKey, 0.28, 15, 8.2)]
+      : [
+          this._createBallShadow(this._orbitKey, 0.28, 15, 8.2),
+          this._createBallShadow(this._accentLights[0], 0.12, 13.5, 7.4),
+          this._createBallShadow(this._accentLights[1], 0.1, 13, 7),
+        ];
 
     this._ballHalo = new THREE.Mesh(
-      new THREE.CircleGeometry(1, 32),
+      new THREE.CircleGeometry(1, this._segments(32, 20)),
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
@@ -549,23 +613,31 @@ export default class Renderer {
     this._ballHalo.position.z = 0.28;
     this.scene.add(this._ballHalo);
 
-    this._trailPositions = Array.from({ length: 6 }, () => new THREE.Vector3());
-    const ghostGeometry = new THREE.SphereGeometry(BALL_R, 24, 24);
+    this._trailPositions = Array.from({ length: this._mobilePerformanceMode ? 3 : 6 }, () => new THREE.Vector3());
+    const ghostGeometry = new THREE.SphereGeometry(BALL_R, this._segments(24, 14), this._segments(24, 12));
     this._trailGhosts = this._trailPositions.map((_, index) => {
+      const material = this._mobilePerformanceMode
+        ? new THREE.MeshBasicMaterial({
+            color: 0xdce3e8,
+            transparent: true,
+            opacity: 0,
+            depthWrite: false,
+          })
+        : this._surfaceMaterial({
+            color: 0xdce3e8,
+            emissive: 0x080c12,
+            emissiveIntensity: 0.08,
+            roughness: 0.24,
+            metalness: 0.9,
+            transparent: true,
+            opacity: 0,
+            depthWrite: false,
+            envMap: this._metalEnvMap.texture,
+            envMapIntensity: 1.35,
+          });
       const ghost = new THREE.Mesh(
         ghostGeometry,
-        new THREE.MeshPhysicalMaterial({
-          color: 0xdce3e8,
-          emissive: 0x080c12,
-          emissiveIntensity: 0.08,
-          roughness: 0.24,
-          metalness: 0.9,
-          transparent: true,
-          opacity: 0,
-          depthWrite: false,
-          envMap: this._metalEnvMap.texture,
-          envMapIntensity: 1.35,
-        })
+        material
       );
       const scale = [1, 1, 0.92, 0.74, 0.54, 0.34][index];
       ghost.scale.setScalar(scale);
@@ -633,7 +705,7 @@ export default class Renderer {
     const rimR = CELL_SIZE * 0.42;
 
     const shadow = new THREE.Mesh(
-      new THREE.CircleGeometry(rimR * 1.62, 48),
+      new THREE.CircleGeometry(rimR * 1.62, this._segments(48, 24)),
       new THREE.MeshBasicMaterial({
         color: 0x000000,
         transparent: true,
@@ -645,7 +717,7 @@ export default class Renderer {
     this._holeGroup.add(shadow);
 
     this._holeGlow = new THREE.Mesh(
-      new THREE.CircleGeometry(rimR * 1.86, 48),
+      new THREE.CircleGeometry(rimR * 1.86, this._segments(48, 24)),
       new THREE.MeshBasicMaterial({
         color,
         transparent: true,
@@ -658,8 +730,8 @@ export default class Renderer {
     this._holeGroup.add(this._holeGlow);
 
     this._holeRim = new THREE.Mesh(
-      new THREE.TorusGeometry(rimR * 1.1, 3.2, 16, 64),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.TorusGeometry(rimR * 1.1, 3.2, this._segments(16, 10), this._segments(64, 32)),
+      this._surfaceMaterial({
         color: 0x8f9ba7,
         emissive: 0x050608,
         emissiveIntensity: 0.16,
@@ -675,7 +747,7 @@ export default class Renderer {
     this._holeGroup.add(this._holeRim);
 
     this._holeInnerWall = new THREE.Mesh(
-      new THREE.CylinderGeometry(rimR * 0.96, rimR * 0.76, 10, 64, 1, true),
+      new THREE.CylinderGeometry(rimR * 0.96, rimR * 0.76, 10, this._segments(64, 32), 1, true),
       new THREE.MeshStandardMaterial({
         color: 0x111722,
         roughness: 0.48,
@@ -688,7 +760,7 @@ export default class Renderer {
     this._holeGroup.add(this._holeInnerWall);
 
     this._holeInnerRing = new THREE.Mesh(
-      new THREE.RingGeometry(rimR * 0.56, rimR * 0.92, 64),
+      new THREE.RingGeometry(rimR * 0.56, rimR * 0.92, this._segments(64, 32)),
       new THREE.MeshBasicMaterial({
         color: 0x101722,
         transparent: true,
@@ -699,14 +771,14 @@ export default class Renderer {
     this._holeGroup.add(this._holeInnerRing);
 
     this._holeCore = new THREE.Mesh(
-      new THREE.CircleGeometry(rimR * 0.61, 64),
+      new THREE.CircleGeometry(rimR * 0.61, this._segments(64, 32)),
       new THREE.MeshBasicMaterial({ color: 0x000000 })
     );
     this._holeCore.position.z = 0.72;
     this._holeGroup.add(this._holeCore);
 
     this._holeEdgeLight = new THREE.Mesh(
-      new THREE.TorusGeometry(rimR * 1.06, 0.72, 8, 64),
+      new THREE.TorusGeometry(rimR * 1.06, 0.72, this._segments(8, 6), this._segments(64, 32)),
       new THREE.MeshBasicMaterial({
         color,
         transparent: true,
@@ -726,7 +798,7 @@ export default class Renderer {
     });
     [-1, 1].forEach((direction) => {
       const bar = new THREE.Mesh(
-        new RoundedBoxGeometry(rimR * 1.05, 2.4, 2.4, 2, 3),
+        new RoundedBoxGeometry(rimR * 1.05, 2.4, 2.4, 2, this._segments(3, 2)),
         lockMaterial.clone()
       );
       bar.rotation.z = direction * Math.PI / 4;
@@ -737,6 +809,7 @@ export default class Renderer {
 
     const pos = this._p(cx, cy);
     this._holeGroup.position.set(pos.x, pos.y, 0.5);
+    this._goalUnlocked = null;
   }
 
   _findGoal(grid) {
@@ -783,10 +856,11 @@ export default class Renderer {
   _createTrapHole(col, row, options = {}) {
     const group = new THREE.Group();
     const rimR = CELL_SIZE * 0.36;
-    const danger = new THREE.Color(options.color || 0x2aa9ff);
+    const isChase = options.kind === 'chase';
+    const danger = new THREE.Color(options.color || (isChase ? CHASE_TRAP_GLOW : STATIC_TRAP_GLOW));
 
     const shadow = new THREE.Mesh(
-      new THREE.CircleGeometry(rimR * 1.56, 48),
+      new THREE.CircleGeometry(rimR * 1.56, this._segments(48, 24)),
       new THREE.MeshBasicMaterial({
         color: 0x000000,
         transparent: true,
@@ -797,56 +871,64 @@ export default class Renderer {
     shadow.position.set(3, -3, 0.12);
     group.add(shadow);
 
-    const glow = new THREE.Mesh(
-      new THREE.RingGeometry(rimR * 0.92, rimR * 1.58, 48),
-      new THREE.MeshBasicMaterial({
-        color: danger,
-        transparent: true,
-        opacity: 0.18,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    glow.position.z = 0.18;
-    group.add(glow);
+    let glow = null;
+    if (!this._mobilePerformanceMode) {
+      glow = new THREE.Mesh(
+        new THREE.RingGeometry(rimR * 0.92, rimR * 1.58, this._segments(48, 24)),
+        new THREE.MeshBasicMaterial({
+          color: danger,
+          transparent: true,
+          opacity: 0.18,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      glow.position.z = 0.18;
+      group.add(glow);
+    }
 
     const rim = new THREE.Mesh(
-      new THREE.TorusGeometry(rimR * 1.04, 2.4, 12, 56),
-      new THREE.MeshPhysicalMaterial({
-        color: options.kind === 'chase' ? 0x171040 : 0x062c56,
-        emissive: options.kind === 'chase' ? 0x5424d6 : 0x0368bd,
-        emissiveIntensity: options.dynamic ? 0.52 : 0.36,
-        roughness: 0.3,
-        metalness: 0.76,
-        clearcoat: 0.9,
-        clearcoatRoughness: 0.18,
-        envMap: this._metalEnvMap.texture,
-        envMapIntensity: 0.82,
-      })
+      new THREE.TorusGeometry(rimR * 1.04, 2.4, this._segments(12, 8), this._segments(56, 28)),
+      this._mobilePerformanceMode
+        ? new THREE.MeshBasicMaterial({ color: isChase ? CHASE_TRAP_EMISSIVE : STATIC_TRAP_EMISSIVE })
+        : this._surfaceMaterial({
+            color: isChase ? CHASE_TRAP_RIM : STATIC_TRAP_RIM,
+            emissive: isChase ? CHASE_TRAP_EMISSIVE : STATIC_TRAP_EMISSIVE,
+            emissiveIntensity: options.dynamic ? 0.52 : 0.36,
+            roughness: 0.3,
+            metalness: 0.76,
+            clearcoat: 0.9,
+            clearcoatRoughness: 0.18,
+            envMap: this._metalEnvMap.texture,
+            envMapIntensity: 0.82,
+          })
     );
     rim.position.z = 1.2;
     group.add(rim);
 
-    const innerRing = new THREE.Mesh(
-      new THREE.RingGeometry(rimR * 0.4, rimR * 0.92, 56),
-      new THREE.MeshBasicMaterial({ color: options.kind === 'chase' ? 0x10092e : 0x03172c })
-    );
-    innerRing.position.z = 0.58;
-    group.add(innerRing);
+    if (!this._mobilePerformanceMode) {
+      const innerRing = new THREE.Mesh(
+        new THREE.RingGeometry(rimR * 0.4, rimR * 0.92, this._segments(56, 28)),
+        new THREE.MeshBasicMaterial({ color: isChase ? CHASE_TRAP_INNER : STATIC_TRAP_INNER })
+      );
+      innerRing.position.z = 0.58;
+      group.add(innerRing);
+    }
 
     const core = new THREE.Mesh(
-      new THREE.CircleGeometry(rimR * 0.48, 56),
+      new THREE.CircleGeometry(rimR * 0.48, this._segments(56, 28)),
       new THREE.MeshBasicMaterial({ color: 0x000000 })
     );
     core.position.z = 0.64;
     group.add(core);
 
-    const vortex = [0.7, 0.52, 0.34].map((scale, index) => {
+    const vortexScales = this._mobilePerformanceMode ? [0.62] : [0.7, 0.52, 0.34];
+    const vortex = vortexScales.map((scale, index) => {
       const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(rimR * scale, 0.56 - index * 0.09, 7, 40),
+        new THREE.TorusGeometry(rimR * scale, 0.56 - index * 0.09, this._segments(7, 5), this._segments(40, 20)),
         new THREE.MeshBasicMaterial({
-          color: index === 1 ? 0x66e6ff : danger,
+          color: index === 1 ? (isChase ? CHASE_TRAP_ACCENT : STATIC_TRAP_ACCENT) : danger,
           transparent: true,
           opacity: 0.44 - index * 0.08,
           blending: THREE.AdditiveBlending,
@@ -917,11 +999,11 @@ export default class Renderer {
       new THREE.ExtrudeGeometry(shape, {
         depth: 2.8,
         bevelEnabled: true,
-        bevelSegments: 2,
+        bevelSegments: this._segments(2, 1),
         bevelSize: 1,
         bevelThickness: 1,
       }),
-      new THREE.MeshPhysicalMaterial({
+      this._surfaceMaterial({
         color: 0xffd83d,
         emissive: 0xffb300,
         emissiveIntensity: 0.62,
@@ -934,22 +1016,25 @@ export default class Renderer {
       })
     );
     star.position.z = -1.4;
-    star.castShadow = true;
+    star.castShadow = !this._mobilePerformanceMode;
     group.add(star);
 
-    const glow = new THREE.Mesh(
-      new THREE.RingGeometry(10.5, 16, 40),
-      new THREE.MeshBasicMaterial({
-        color: 0xffe35b,
-        transparent: true,
-        opacity: 0.24,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    glow.position.z = -2.2;
-    group.add(glow);
+    let glow = null;
+    if (!this._mobilePerformanceMode) {
+      glow = new THREE.Mesh(
+        new THREE.RingGeometry(10.5, 16, this._segments(40, 24)),
+        new THREE.MeshBasicMaterial({
+          color: 0xffe35b,
+          transparent: true,
+          opacity: 0.24,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      glow.position.z = -2.2;
+      group.add(glow);
+    }
     group.position.copy(this._p(
       col * CELL_SIZE + CELL_SIZE / 2,
       row * CELL_SIZE + CELL_SIZE / 2,
@@ -961,61 +1046,39 @@ export default class Renderer {
   }
 
   _syncMovingTraps(movingTraps) {
-    const activeIds = new Set(movingTraps.filter(trap => trap.active).map(trap => trap.id));
-    for (const [id, mesh] of this._movingTrapMeshes) {
-      if (activeIds.has(id)) continue;
-      this._disposeObject(mesh);
-      this._movingTrapGroup.remove(mesh);
-      this._movingTrapMeshes.delete(id);
-    }
+    const syncToken = ++this._movingTrapSyncToken;
 
-    movingTraps.forEach((trap) => {
-      if (!trap.active) return;
+    for (let index = 0; index < movingTraps.length; index++) {
+      const trap = movingTraps[index];
+      if (!trap.active) continue;
       let mesh = this._movingTrapMeshes.get(trap.id);
       if (!mesh) {
         mesh = this._createTrapHole(0, 0, {
           dynamic: true,
           kind: trap.kind,
-          color: trap.kind === 'chase' ? 0x7964ff : 0x39d5ff,
+          color: trap.kind === 'chase' ? CHASE_TRAP_GLOW : STATIC_TRAP_GLOW,
         });
         this._movingTrapMeshes.set(trap.id, mesh);
         this._movingTrapGroup.add(mesh);
       }
-      mesh.position.copy(this._p(trap.x, trap.y, 0.58));
+      mesh.position.set(trap.x - HW, HH - trap.y, 0.58);
+      mesh.userData.syncToken = syncToken;
       mesh.userData.spawnFlash = trap.spawnFlash || 0;
       trap.spawnFlash = Math.max(0, (trap.spawnFlash || 0) - 0.035);
-    });
+    }
+
+    for (const [id, mesh] of this._movingTrapMeshes) {
+      if (mesh.userData.syncToken === syncToken) continue;
+      this._disposeObject(mesh);
+      this._movingTrapGroup.remove(mesh);
+      this._movingTrapMeshes.delete(id);
+    }
   }
 
-  _syncPatrolTracks(movingTraps) {
-    const patrols = movingTraps.filter(trap => trap.kind === 'patrol');
-    const signature = patrols
-      .map(trap => `${trap.id}:${trap.waypoints.map(point => `${point.col},${point.row}`).join(';')}`)
-      .join('|');
-    if (signature === this._patrolTrackSignature) return;
-
-    this._patrolTrackSignature = signature;
+  _syncPatrolTracks() {
+    if (this._patrolTrackSignature !== null) return;
+    this._patrolTrackSignature = '';
     this._disposeGroupChildren(this._patrolTrackGroup);
-    patrols.forEach((trap) => {
-      const points = trap.waypoints.map(point => this._p(
-        point.col * CELL_SIZE + CELL_SIZE / 2,
-        point.row * CELL_SIZE + CELL_SIZE / 2,
-        0.44
-      ));
-      if (points.length < 2) return;
-
-      const rail = new THREE.Mesh(
-        new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), points.length * 5, 1.5, 6, false),
-        new THREE.MeshBasicMaterial({
-          color: 0x65e6ff,
-          transparent: true,
-          opacity: 0.34,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        })
-      );
-      this._patrolTrackGroup.add(rail);
-    });
   }
 
   _getCellSignature(grid, cellType) {
@@ -1071,9 +1134,23 @@ export default class Renderer {
     ripple.mesh.material.opacity = 0.82;
   }
 
+  notifyTrapSuction(x, y) {
+    [0.56, 0.34].forEach((scale, index) => {
+      const ripple = this._ripples[this._rippleCursor++ % this._ripples.length];
+      ripple.life = 1 - index * 0.16;
+      ripple.mesh.visible = true;
+      ripple.mesh.position.copy(this._p(x, y, 0.62 + index * 0.03));
+      ripple.mesh.scale.set(scale, scale, 1);
+      ripple.mesh.material.color.set(index === 0 ? 0x54dcff : 0x7964ff);
+      ripple.mesh.material.opacity = 0.9 - index * 0.16;
+    });
+  }
+
   resetLevelEffects() {
     this._currentLevel = -1;
     this._goalPos = null;
+    this._gridRevision = -1;
+    this._activeGrid = null;
     this._trapSignature = null;
     this._starSignature = null;
     this._trailReady = false;
@@ -1104,13 +1181,54 @@ export default class Renderer {
     this.gl.setSize(Math.floor(MAZE * scale), Math.floor(MAZE * scale));
   }
 
-  draw(levelIndex, ball, gx, gy, goalUnlocked = true, movingTraps = [], grid = null) {
-    this.time += 1 / 60;
+  _setPixelRatio(ratio) {
+    const minRatio = Math.min(MOBILE_MIN_PIXEL_RATIO, this._maxPixelRatio);
+    const nextRatio = Math.max(
+      minRatio,
+      Math.min(this._maxPixelRatio, Math.round(ratio * 100) / 100)
+    );
+    if (nextRatio === this._pixelRatio) return false;
+    this._pixelRatio = nextRatio;
+    this.gl.setPixelRatio(this._pixelRatio);
+    this.resize();
+    return true;
+  }
+
+  _updateAdaptiveQuality(now, frameMs) {
+    if (!this._mobilePerformanceMode) return;
+    this._frameTimeEma += (frameMs - this._frameTimeEma) * 0.06;
+    const elapsed = now - this._lastResolutionAdjustTime;
+    let nextRatio = this._pixelRatio;
+
+    if (this._frameTimeEma > 21 && elapsed >= 1600) {
+      nextRatio = Math.max(MOBILE_MIN_PIXEL_RATIO, this._pixelRatio - 0.05);
+    } else if (this._frameTimeEma < 18 && elapsed >= 1800) {
+      nextRatio = Math.min(MOBILE_MAX_PIXEL_RATIO, this._pixelRatio + 0.05);
+    }
+
+    if (this._setPixelRatio(nextRatio)) this._lastResolutionAdjustTime = now;
+  }
+
+  draw(levelIndex, ball, gx, gy, goalUnlocked = true, movingTraps = [], grid = null, gridRevision = 0) {
+    const now = performance.now();
+    const frameMs = this._lastFrameTime > 0
+      ? Math.min(50, Math.max(1, now - this._lastFrameTime))
+      : 1000 / 60;
+    this._lastFrameTime = now;
+    this._updateAdaptiveQuality(now, frameMs);
+    this.time += frameMs / 1000;
     const level = LEVELS[levelIndex];
     const activeGrid = grid || level.grid;
 
     if (levelIndex !== this._currentLevel) {
       this._currentLevel = levelIndex;
+      if (this._mobilePerformanceMode) {
+        if (this._pixelRatio < MOBILE_LEVEL_PIXEL_RATIO) {
+          this._setPixelRatio(Math.min(MOBILE_LEVEL_PIXEL_RATIO, this._maxPixelRatio));
+        }
+        this._frameTimeEma = 1000 / 60;
+        this._lastResolutionAdjustTime = now;
+      }
       this._buildWalls(level);
       this._goalPos = null;
       this._trailReady = false;
@@ -1121,51 +1239,64 @@ export default class Renderer {
       this._frameMat.color.set(level.color).lerp(new THREE.Color(0xd7f8ff), 0.64);
       this._floorMat.color.set(level.color).lerp(new THREE.Color(0xe4f8ff), 0.38);
       this._gridMat.color.set(level.color).lerp(new THREE.Color(0xc7f5ff), 0.68);
-      this._lightPools[2].material.color.set(level.color);
+      this._lightPools[this._lightPools.length - 1].material.color.set(level.color);
       this._updateFloorTiles(level);
       this.scene.background = new THREE.Color(level.color).lerp(new THREE.Color(0x061341), 0.88);
     }
 
-    this._syncTrapHoles(activeGrid);
-    this._syncStars(activeGrid);
+    const gridChanged = activeGrid !== this._activeGrid || gridRevision !== this._gridRevision;
+    if (gridChanged) {
+      this._activeGrid = activeGrid;
+      this._gridRevision = gridRevision;
+      this._syncTrapHoles(activeGrid);
+      this._syncStars(activeGrid);
+
+      const goal = this._findGoal(activeGrid);
+      if (goal && (!this._goalPos || this._goalPos.x !== goal.x || this._goalPos.y !== goal.y)) {
+        this._goalPos = goal;
+        this._buildHole(goal.x, goal.y, level);
+      }
+    }
+
     this._syncMovingTraps(movingTraps);
     this._syncPatrolTracks(movingTraps);
 
-    const goal = this._findGoal(activeGrid);
-    if (goal && (!this._goalPos || this._goalPos.x !== goal.x || this._goalPos.y !== goal.y)) {
-      this._goalPos = goal;
-      this._buildHole(goal.x, goal.y, level);
-    }
     this._setGoalUnlocked(goalUnlocked);
 
-    this._updateAmbientLights();
+    const updateDecorativeEffects = !this._mobilePerformanceMode || this._decorativeFrame++ % 2 === 0;
+    if (updateDecorativeEffects) this._updateAmbientLights();
     this._updateBall(ball);
     this._updateEffects();
-    this._updateTrapHoles();
-    this._updateStars();
+    if (updateDecorativeEffects) {
+      this._updateTrapHoles();
+      this._updateStars();
 
-    if (this._holeRim) {
-      this._holeRim.rotation.z += 0.002;
-      this._holeEdgeLight.material.opacity = this._goalUnlocked
-        ? 0.25 + Math.sin(this.time * 2.4) * 0.1
-        : 0.06;
-      this._holeGlow.material.opacity = this._goalUnlocked
-        ? 0.055 + Math.sin(this.time * 2.1) * 0.018
-        : 0.018;
-      const pulse = 1 + Math.sin(this.time * 2.4) * 0.08;
-      this._holeGlow.scale.set(pulse, pulse, 1);
-    }
+      if (this._holeRim) {
+        this._holeRim.rotation.z += 0.002;
+        this._holeEdgeLight.material.opacity = this._goalUnlocked
+          ? 0.25 + Math.sin(this.time * 2.4) * 0.1
+          : 0.06;
+        this._holeGlow.material.opacity = this._goalUnlocked
+          ? 0.055 + Math.sin(this.time * 2.1) * 0.018
+          : 0.018;
+        const pulse = 1 + Math.sin(this.time * 2.4) * 0.08;
+        this._holeGlow.scale.set(pulse, pulse, 1);
+      }
 
-    this._trayGlowMat.opacity = 0.1 + Math.sin(this.time * 1.8) * 0.025;
-    if (this._wallMesh) {
-      this._wallMesh.material.emissiveIntensity = 0.12 + Math.sin(this.time * 1.5) * 0.025 + this._hitFlash * 0.035;
-      this._wallCapMesh.material.opacity = 0.25 + Math.sin(this.time * 1.8) * 0.035;
+      this._trayGlowMat.opacity = 0.1 + Math.sin(this.time * 1.8) * 0.025;
+      if (this._wallMesh) {
+        this._wallMesh.material.emissiveIntensity = 0.12 + Math.sin(this.time * 1.5) * 0.025 + this._hitFlash * 0.035;
+        if (!this._mobilePerformanceMode) {
+          this._wallCapMesh.material.opacity = 0.25 + Math.sin(this.time * 1.8) * 0.035;
+        }
+      }
     }
     this.gl.render(this.scene, this.cam);
   }
 
   _setGoalUnlocked(unlocked) {
     if (!this._holeRim || !this._holeEdgeLight || !this._holeLock) return;
+    if (this._goalUnlocked === unlocked) return;
     this._goalUnlocked = unlocked;
     this._holeLock.visible = !unlocked;
     this._holeRim.material.color.set(unlocked ? 0x8f9ba7 : 0x343b45);
@@ -1179,26 +1310,23 @@ export default class Renderer {
     const sweepY = Math.sin(orbit * 1.18) * HH * 0.7;
     this._orbitKey.position.set(sweepX, sweepY, 175 + Math.sin(orbit * 1.7) * 24);
 
-    const accentA = this._accentLights[0];
-    const accentB = this._accentLights[1];
-    accentA.position.set(
-      Math.cos(orbit + Math.PI * 0.75) * HW * 0.92,
-      Math.sin(orbit * 0.86 + Math.PI * 0.75) * HH * 0.9,
-      92
-    );
-    accentB.position.set(
-      Math.cos(orbit + Math.PI * 1.6) * HW * 0.9,
-      Math.sin(orbit * 1.08 + Math.PI * 1.6) * HH * 0.86,
-      86
-    );
+    if (!this._mobilePerformanceMode) {
+      const accentA = this._accentLights[0];
+      const accentB = this._accentLights[1];
+      accentA.position.set(
+        Math.cos(orbit + Math.PI * 0.75) * HW * 0.92,
+        Math.sin(orbit * 0.86 + Math.PI * 0.75) * HH * 0.9,
+        92
+      );
+      accentB.position.set(
+        Math.cos(orbit + Math.PI * 1.6) * HW * 0.9,
+        Math.sin(orbit * 1.08 + Math.PI * 1.6) * HH * 0.86,
+        86
+      );
+    }
 
-    const poolPositions = [
-      accentA.position,
-      accentB.position,
-      this._orbitKey.position,
-    ];
     this._lightPools.forEach((pool, index) => {
-      const source = poolPositions[index];
+      const source = this._lightPoolSources[index];
       pool.position.set(source.x, source.y, 0.18);
       const pulse = 1 + Math.sin(this.time * (1.2 + index * 0.16) + index) * 0.12;
       pool.scale.setScalar(pool.userData.baseScale * pulse);
@@ -1206,8 +1334,9 @@ export default class Renderer {
   }
 
   _updateEffects() {
-    this._ripples.forEach((ripple) => {
-      if (ripple.life <= 0) return;
+    for (let index = 0; index < this._ripples.length; index++) {
+      const ripple = this._ripples[index];
+      if (ripple.life <= 0) continue;
 
       ripple.life = Math.max(0, ripple.life - 0.045);
       const progress = 1 - ripple.life;
@@ -1215,75 +1344,98 @@ export default class Renderer {
       ripple.mesh.scale.set(size, size, 1);
       ripple.mesh.material.opacity = ripple.life * 0.58;
       ripple.mesh.visible = ripple.life > 0;
-    });
+    }
   }
 
   _updateTrapHoles() {
-    [...this._trapMeshes, ...this._movingTrapMeshes.values()].forEach((trap, index) => {
-      const { glow, rim, vortex, phase, dynamic, kind, spawnFlash } = trap.userData;
-      const speed = dynamic ? 4.9 : 3.4;
-      const wave = Math.sin(this.time * speed + phase);
-      const pulse = 1 + wave * (dynamic ? 0.12 : 0.09) + spawnFlash * 0.22;
+    let index = 0;
+    for (const trap of this._trapMeshes) this._updateTrapHole(trap, index++);
+    for (const trap of this._movingTrapMeshes.values()) this._updateTrapHole(trap, index++);
+  }
 
+  _updateTrapHole(trap, index) {
+    const { glow, rim, vortex, phase, dynamic, kind, spawnFlash } = trap.userData;
+    const speed = dynamic ? 4.9 : 3.4;
+    const wave = Math.sin(this.time * speed + phase);
+    const pulse = 1 + wave * (dynamic ? 0.12 : 0.09) + spawnFlash * 0.22;
+
+    if (glow) {
       glow.scale.set(pulse, pulse, 1);
       glow.material.opacity = 0.14 + wave * 0.045 + spawnFlash * 0.24;
-      rim.rotation.z += (kind === 'chase' ? 0.015 : 0.006) + index * 0.0006;
-      vortex.forEach((ring, ringIndex) => {
-        ring.rotation.z += (ringIndex % 2 === 0 ? 1 : -1) * (dynamic ? 0.024 : 0.016 + ringIndex * 0.006);
-        const ringPulse = 1 + Math.sin(this.time * (4.2 + ringIndex) + phase) * 0.08;
-        ring.scale.set(ringPulse, ringPulse, 1);
-      });
-    });
+    }
+    rim.rotation.z += (kind === 'chase' ? 0.015 : 0.006) + index * 0.0006;
+    for (let ringIndex = 0; ringIndex < vortex.length; ringIndex++) {
+      const ring = vortex[ringIndex];
+      ring.rotation.z += (ringIndex % 2 === 0 ? 1 : -1) * (dynamic ? 0.024 : 0.016 + ringIndex * 0.006);
+      const ringPulse = 1 + Math.sin(this.time * (4.2 + ringIndex) + phase) * 0.08;
+      ring.scale.set(ringPulse, ringPulse, 1);
+    }
   }
 
   _updateStars() {
-    this._starMeshes.forEach((group) => {
+    for (let index = 0; index < this._starMeshes.length; index++) {
+      const group = this._starMeshes[index];
       const { star, glow, phase } = group.userData;
       const float = Math.sin(this.time * 3 + phase);
       group.position.z = 8 + float * 2.4;
       star.rotation.z += 0.018;
       star.rotation.y = Math.sin(this.time * 1.8 + phase) * 0.24;
       const pulse = 1 + float * 0.1;
-      glow.scale.set(pulse, pulse, 1);
-      glow.material.opacity = 0.19 + float * 0.07;
-    });
+      if (glow) {
+        glow.scale.set(pulse, pulse, 1);
+        glow.material.opacity = 0.19 + float * 0.07;
+      }
+    }
   }
 
   _updateBall(ball) {
-    const pos = ball.getDrawPos();
-    this._lastBallPos = { x: pos.x, y: pos.y };
+    const pos = ball.getDrawPos(this._drawPos);
+    this._lastBallPos.x = pos.x;
+    this._lastBallPos.y = pos.y;
 
     if (ball.falling) {
       const progress = ball.fallProgress;
       const scale = Math.max(0.01, 1 - progress);
-      this._ballGroup.scale.set(scale, scale, Math.max(0.01, 1 - progress * 1.5));
-      this._ballGroup.position.copy(
-        this._p(ball.goalX ?? pos.x, ball.goalY ?? pos.y, BALL_Z - 40 * progress * progress)
-      );
       const isTrap = ball.fallType === 'trap';
+      const swirlRadius = isTrap ? Math.sin(Math.min(1, progress) * Math.PI) * 8 : 0;
+      const swirlAngle = progress * Math.PI * 6;
+      this._ballGroup.scale.set(scale, scale, Math.max(0.01, 1 - progress * 1.5));
+      this._scratchBallPoint.set(
+        pos.x - HW + Math.cos(swirlAngle) * swirlRadius,
+        HH - pos.y + Math.sin(swirlAngle) * swirlRadius,
+        BALL_Z - 40 * progress * progress
+      );
+      this._ballGroup.position.copy(this._scratchBallPoint);
+      this._ballGroup.rotation.z += isTrap ? 0.18 + progress * 0.24 : 0.04;
       this.ball3D.material.emissive.set(isTrap ? 0x1f9dff : this._levelColor);
       this.ball3D.material.emissiveIntensity = progress * (isTrap ? 0.7 : 0.45);
-      this._ballShadows.forEach((shadow) => { shadow.visible = false; });
+      for (let index = 0; index < this._ballShadows.length; index++) {
+        this._ballShadows[index].visible = false;
+      }
       this._ballHalo.visible = false;
-      this._trailGhosts.forEach((ghost) => { ghost.visible = false; });
-      this._ballLight.color.set(isTrap ? 0x1f9dff : this._levelColor);
-      this._ballLight.intensity = 2.2 * scale;
-      this._ballLight.position.copy(this._ballGroup.position);
+      for (let index = 0; index < this._trailGhosts.length; index++) {
+        this._trailGhosts[index].visible = false;
+      }
+      if (!this._mobilePerformanceMode) {
+        this._ballLight.color.set(isTrap ? 0x1f9dff : this._levelColor);
+        this._ballLight.intensity = 2.2 * scale;
+        this._ballLight.position.copy(this._ballGroup.position);
+      }
       return;
     }
 
     this._ballGroup.scale.set(1, 1, 1);
     this.ball3D.material.emissive.setHex(0x090d14);
     this.ball3D.material.emissiveIntensity = 0.08;
-    this._ballLight.color.copy(this._levelColor);
+    if (!this._mobilePerformanceMode) this._ballLight.color.copy(this._levelColor);
 
-    const point = this._p(pos.x, pos.y, BALL_Z);
+    const point = this._scratchBallPoint.set(pos.x - HW, HH - pos.y, BALL_Z);
     this._ballGroup.position.copy(point);
 
     const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
     if (speed > 0.1) {
       this._ballGroup.rotateOnWorldAxis(
-        new THREE.Vector3(ball.vy, ball.vx, 0).normalize(),
+        this._scratchRollAxis.set(ball.vy, ball.vx, 0).normalize(),
         speed / BALL_R
       );
     }
@@ -1291,23 +1443,28 @@ export default class Renderer {
     this._updateBallShadows(point, speed);
 
     this._ballHalo.visible = true;
-    this._ballHalo.position.copy(this._p(pos.x, pos.y, 0.28));
+    this._ballHalo.position.set(point.x, point.y, 0.28);
     const haloSize = 21 + speed * 1.4;
     this._ballHalo.scale.set(haloSize, haloSize, 1);
     this._ballHalo.material.opacity = 0.1 + Math.min(speed / 7, 1) * 0.12;
     this._ballMarkers[0].material.emissiveIntensity = 0.2 + Math.min(speed / 5, 1) * 0.28;
     this._updateBallTrail(point, speed);
 
-    this._ballLight.position.copy(point);
-    this._ballLight.intensity = this._hitFlash > 0
-      ? (this._hitFlash--, 3.5)
-      : 1.0 + Math.min(speed / 5, 1) * 0.9;
+    if (this._mobilePerformanceMode) {
+      if (this._hitFlash > 0) this._hitFlash--;
+    } else {
+      this._ballLight.position.copy(point);
+      this._ballLight.intensity = this._hitFlash > 0
+        ? (this._hitFlash--, 3.5)
+        : 1.0 + Math.min(speed / 5, 1) * 0.9;
+    }
   }
 
   _updateBallShadows(point, speed) {
-    this._ballShadows.forEach((shadow, index) => {
+    for (let index = 0; index < this._ballShadows.length; index++) {
+      const shadow = this._ballShadows[index];
       const { source, opacity, scaleX, scaleY } = shadow.userData;
-      const direction = new THREE.Vector2(
+      const direction = this._scratchShadowDirection.set(
         point.x - source.position.x,
         point.y - source.position.y
       );
@@ -1331,16 +1488,18 @@ export default class Renderer {
         1
       );
       shadow.material.opacity = opacity * localStrength;
-    });
+    }
   }
 
   _updateBallTrail(point, speed) {
-    const floorPoint = new THREE.Vector3(point.x, point.y, BALL_Z - 0.45);
+    const floorPoint = this._scratchTrailPoint.set(point.x, point.y, BALL_Z - 0.45);
     const previous = this._trailPositions[0];
     const teleported = this._trailReady && previous.distanceToSquared(floorPoint) > CELL_SIZE * CELL_SIZE * 4;
 
     if (!this._trailReady || teleported) {
-      this._trailPositions.forEach((trailPoint) => trailPoint.copy(floorPoint));
+      for (let index = 0; index < this._trailPositions.length; index++) {
+        this._trailPositions[index].copy(floorPoint);
+      }
       this._trailReady = true;
     }
 
@@ -1352,11 +1511,12 @@ export default class Renderer {
     }
 
     const strength = Math.min(speed / 5, 1);
-    this._trailGhosts.forEach((ghost, index) => {
+    for (let index = 0; index < this._trailGhosts.length; index++) {
+      const ghost = this._trailGhosts[index];
       ghost.position.copy(this._trailPositions[index]);
       ghost.visible = strength > 0.08;
-      ghost.material.opacity = strength * [0.26, 0.22, 0.17, 0.12, 0.075, 0.035][index];
+      ghost.material.opacity = strength * TRAIL_OPACITIES[index];
       ghost.quaternion.copy(this._ballGroup.quaternion);
-    });
+    }
   }
 }
